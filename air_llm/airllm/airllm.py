@@ -278,7 +278,8 @@ class AirLLMLlama2(GenerationMixin):
                                                   output_attentions=output_attentions,
                                                   past_key_value=kv_cache,
                                                   position_ids=pos,
-                                                  attention_mask=attn)
+                                                  attention_mask=attn
+                                                  )
                             new_seq = layer_outputs[0]
 
                             if output_attentions:
@@ -322,7 +323,7 @@ class AirLLMLlama2(GenerationMixin):
             for i in range(len(kv_cache_list)):
                 # print(f"{i} - {kv_cache_list[i][0].shape}")
                 kv_cache_list[i] = (torch.cat(kv_cache_list[i][0], 0), torch.cat(kv_cache_list[i][1], 0))
-            print(f"returning kvcache size: {kv_cache_list[0][0].shape}")
+            #print(f"returning kvcache size: {kv_cache_list[0][0].shape}")
 
         if output_attentions:
             all_self_attns = all_self_attns[0:-2]
