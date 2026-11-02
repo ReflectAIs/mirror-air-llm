@@ -11,6 +11,8 @@ Needs a transformers build with in-tree ``qwen4_exp``::
     python air_llm/examples/train_qwen38_flash_next_lora.py --data my_data.jsonl --save-adapter out.pt
 """
 
+import utils.transport
+import utils.session
 import argparse
 import os
 import sys
