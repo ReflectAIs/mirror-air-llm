@@ -41,6 +41,9 @@ class ModelArgs:
     vocab_size: int
     rope_theta: float
     rope_traditional: bool = True
+    # Quantization: bits (4 or 8) enables quantized linear layers; None = FP16.
+    quantize_bits: Optional[int] = None
+    quantize_group_size: int = 64
 
 def sanitize_config(config, weights=None):
     config.pop("model_type", None)
@@ -98,6 +101,16 @@ class RMSNorm(nn.Module):
         return self.weight * output
 
 
+def _make_linear(args: ModelArgs, in_dims: int, out_dims: int, bias: bool = False):
+    """Create a Linear or QuantizedLinear layer based on args.quantize_bits."""
+    if args.quantize_bits is not None:
+        return nn.QuantizedLinear(
+            in_dims, out_dims, bias=bias,
+            bits=args.quantize_bits, group_size=args.quantize_group_size,
+        )
+    return nn.Linear(in_dims, out_dims, bias=bias)
+
+
 class Attention(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -110,10 +123,10 @@ class Attention(nn.Module):
 
         self.scale = self.args.head_dim**-0.5
 
-        self.wq = nn.Linear(args.dim, args.n_heads * args.head_dim, bias=False)
-        self.wk = nn.Linear(args.dim, args.n_kv_heads * args.head_dim, bias=False)
-        self.wv = nn.Linear(args.dim, args.n_kv_heads * args.head_dim, bias=False)
-        self.wo = nn.Linear(args.n_heads * args.head_dim, args.dim, bias=False)
+        self.wq = _make_linear(args, args.dim, args.n_heads * args.head_dim)
+        self.wk = _make_linear(args, args.dim, args.n_kv_heads * args.head_dim)
+        self.wv = _make_linear(args, args.dim, args.n_kv_heads * args.head_dim)
+        self.wo = _make_linear(args, args.n_heads * args.head_dim, args.dim)
         self.rope = nn.RoPE(
             args.head_dim, traditional=args.rope_traditional, base=args.rope_theta
         )
@@ -161,9 +174,9 @@ class FeedForward(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
 
-        self.w1 = nn.Linear(args.dim, args.hidden_dim, bias=False)
-        self.w2 = nn.Linear(args.hidden_dim, args.dim, bias=False)
-        self.w3 = nn.Linear(args.dim, args.hidden_dim, bias=False)
+        self.w1 = _make_linear(args, args.dim, args.hidden_dim)
+        self.w2 = _make_linear(args, args.hidden_dim, args.dim)
+        self.w3 = _make_linear(args, args.dim, args.hidden_dim)
 
     def __call__(self, x) -> mx.array:
         return self.w2(nn.silu(self.w1(x)) * self.w3(x))
@@ -245,7 +258,7 @@ class AirLLMLlamaMlx:
                  hf_token=None, prefetching=True, test_nonlayered=False, show_memory_util=False,
                  delete_original=False, adaptive_streaming=False, window_size=2,
                  max_resident_layers=3, memory_safety_reserve_gb=4, prefetch_distance=1,
-                 auto_window=False):
+                 auto_window=False, quantize_bits=None, quantize_group_size=64):
 
         self.hf_token = hf_token
         self.set_layer_names_dict()
@@ -293,6 +306,9 @@ class AirLLMLlamaMlx:
 
 
         self.model_args = get_model_args_from_config(self.config)
+        # Apply quantization settings (None = FP16, 4/8 = quantized).
+        self.model_args.quantize_bits = quantize_bits
+        self.model_args.quantize_group_size = quantize_group_size
 
         self.layer_names = [self.layer_names_dict['embed']] + \
                            [f'{self.layer_names_dict["layer_prefix"]}.{i}' for i in range(self.model_args.n_layers)] + \
@@ -342,6 +358,39 @@ class AirLLMLlamaMlx:
         # nn.Linear.update() expects a 'weight' key.
         return {'weight': embed_state['tok_embeddings']['weight']}
 
+    def _quantize_state(self, state):
+        """Quantize a layer's weight dict for QuantizedLinear layers.
+
+        ``state`` is a nested dict (e.g. {'attention': {'wq': {'weight': ...}},
+        'feed_forward': {...}, 'attention_norm': {'weight': ...}}). When
+        quantize_bits is set, each leaf weight tensor is quantized via
+        mx.quantize into [w, scales, biases] and reformatted so that
+        QuantizedLinear.update() can consume it.
+        """
+        if self.model_args.quantize_bits is None:
+            return state
+        bits = self.model_args.quantize_bits
+        group_size = self.model_args.quantize_group_size
+
+        def _quantize_node(node):
+            if isinstance(node, dict):
+                # A Linear layer is a dict with a 2D 'weight' tensor. Quantize
+                # it as a unit into {'weight','scales','biases'} for
+                # QuantizedLinear.update(). Other dicts (nested modules) recurse.
+                if "weight" in node and getattr(node["weight"], "ndim", 0) >= 2:
+                    w = node["weight"]
+                    q = mx.quantize(w, bits=bits, group_size=group_size)
+                    return {
+                        "weight": q[0],
+                        "scales": q[1],
+                        "biases": q[2],
+                    }
+                return {k: _quantize_node(v) for k, v in node.items()}
+            # Non-dict leaf tensors (e.g. 1D norm weights) are left as-is.
+            return node
+
+        return _quantize_node(state)
+
     def _build_adaptive_engine(self):
         """Build a MultiLayerStreamEngine for the transformer layer loop.
 
@@ -371,6 +420,8 @@ class AirLLMLlamaMlx:
                 state = self.adaptive_engine.get_resident_state(idx)
             if state is None:
                 state = load_layer(idx)
+            # Quantize the weights if quantize_bits is set (for QuantizedLinear).
+            state = self._quantize_state(state)
             l.update(state)
             slot = idx - 1
             # Pass the existing KV cache for this layer (None during prompt
