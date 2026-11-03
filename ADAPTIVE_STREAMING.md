@@ -15,6 +15,13 @@ pipeline, and asynchronous prefetching.
 > FP16 exactly) but is **slower than FP16** on Apple Silicon and does not reduce
 > memory in the current implementation. See [`PHASE8_REPORT.md`](PHASE8_REPORT.md).
 
+> **Phase 9 update**: Persistent quantized checkpoints are supported via
+> `air_llm/airllm/quantize_checkpoint.py` (`convert_checkpoint`). Convert an
+> FP16 checkpoint to `.8bit`/`.4bit` once, then load it with `quantize_bits`.
+> This reduces disk (46.8%/71.8%) and preserves quality (8-bit byte-identical)
+> but does not reduce runtime RSS on small matrices. See
+> [`PHASE9_REPORT.md`](PHASE9_REPORT.md).
+
 ## 1. Configuration
 
 All values are configurable via `AdaptiveLayerManagerConfig`:
