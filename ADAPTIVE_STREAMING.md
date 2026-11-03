@@ -10,6 +10,11 @@ pipeline, and asynchronous prefetching.
 > configuration is now enforced (0 disables prefetching). See
 > [`PHASE7_REPORT.md`](PHASE7_REPORT.md).
 
+> **Phase 8 update**: Weight quantization is supported via `quantize_bits`
+> (4 or 8) and `quantize_group_size`. It preserves output quality (8-bit matches
+> FP16 exactly) but is **slower than FP16** on Apple Silicon and does not reduce
+> memory in the current implementation. See [`PHASE8_REPORT.md`](PHASE8_REPORT.md).
+
 ## 1. Configuration
 
 All values are configurable via `AdaptiveLayerManagerConfig`:

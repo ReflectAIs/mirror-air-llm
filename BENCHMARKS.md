@@ -9,6 +9,12 @@ at runtime.
 > The 7× speedup comes from cross-token residency; the compute bottleneck is the
 > MLX matmul kernels, not Python-level streaming.
 
+> **Phase 8 update**: Weight quantization (8-bit/4-bit) **preserves quality**
+> (8-bit matches FP16 output exactly) but does **NOT improve throughput** — the
+> M1 Pro's native FP16 matmul is faster than quantized matmul. Quantization also
+> does not reduce memory in the current implementation (holds FP16 + quantized
+> weights). See [`PHASE8_REPORT.md`](PHASE8_REPORT.md).
+
 ## 1. Benchmark Suite
 
 Two benchmarks are provided:
