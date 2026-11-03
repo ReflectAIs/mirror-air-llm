@@ -136,7 +136,12 @@ def _build_index_cache(checkpoint_path: str) -> dict:
         name = path.name
         if not (name.endswith(".safetensors") or name.endswith(".mlx.npz")):
             continue
-        stem = name.rsplit(".", 1)[0]
+        # Strip all known extensions: ".safetensors", ".mlx.npz", ".mlx".
+        stem = name
+        for ext in (".safetensors", ".mlx.npz", ".mlx"):
+            if stem.endswith(ext):
+                stem = stem[: -len(ext)]
+                break
         # Match the trailing layer index in e.g. "model.layers.12".
         marker = ".layers."
         if marker in stem:

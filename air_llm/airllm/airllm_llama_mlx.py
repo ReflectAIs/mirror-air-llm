@@ -270,6 +270,12 @@ class AirLLMLlamaMlx:
             self.adaptive_manager = AdaptiveLayerManager(
                 config=cfg,
                 memory_provider=host_memory_provider,
+                # Estimate per-layer sizes from the on-disk shards so the
+                # manager can track resident memory accurately (used by the
+                # auto-window-sizing logic).
+                layer_size_provider=shard_size_provider(
+                    str(find_or_create_local_splitted_path(model_local_path_or_repo_id)[1])
+                ),
             )
 
 
