@@ -4,6 +4,11 @@ This document describes the benchmark suite and reports **actual measured
 results**. No numbers here are invented or estimated — every metric is measured
 at runtime.
 
+> **Phase 7 update**: The engine is **compute-bound, not I/O-bound**. After the
+> double-load fix, disk I/O is <4% of wall time (see [`PHASE7_REPORT.md`](PHASE7_REPORT.md)).
+> The 7× speedup comes from cross-token residency; the compute bottleneck is the
+> MLX matmul kernels, not Python-level streaming.
+
 ## 1. Benchmark Suite
 
 Two benchmarks are provided:

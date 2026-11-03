@@ -3,6 +3,13 @@
 This document describes the `AdaptiveLayerManager`, the sliding-window loading
 pipeline, and asynchronous prefetching.
 
+> **Phase 7 update**: The MLX path disables the background prefetch worker
+> (`prefetch_enabled = False`) because MLX loading creates thread-bound lazy
+> arrays that cannot be evaluated in the main thread. Layers load synchronously
+> in the main thread, which is safe and correct. The `prefetch_distance`
+> configuration is now enforced (0 disables prefetching). See
+> [`PHASE7_REPORT.md`](PHASE7_REPORT.md).
+
 ## 1. Configuration
 
 All values are configurable via `AdaptiveLayerManagerConfig`:
