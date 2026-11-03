@@ -1,12 +1,15 @@
 
 import argparse
 import json
+import logging
 import time
 import gc
 from tqdm import tqdm
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,6 +19,13 @@ import psutil
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, AutoModel, GenerationMixin, GenerationConfig
 from .utils import clean_memory, load_layer, \
     find_or_create_local_splitted_path
+from .adaptive_layer_manager import (
+    AdaptiveLayerManager,
+    AdaptiveLayerManagerConfig,
+    WindowMode,
+)
+from .memory_providers import host_memory_provider, shard_size_provider
+from .multi_layer_stream import MultiLayerStreamEngine
 
 
 
@@ -233,7 +243,9 @@ class AirLLMLlamaMlx:
     def __init__(self, model_local_path_or_repo_id, device="cuda:0", dtype=None, max_seq_len=512,
                  layer_shards_saving_path=None, profiling_mode=False, compression=None,
                  hf_token=None, prefetching=True, test_nonlayered=False, show_memory_util=False,
-                 delete_original=False):
+                 delete_original=False, adaptive_streaming=False, window_size=2,
+                 max_resident_layers=3, memory_safety_reserve_gb=4, prefetch_distance=1,
+                 auto_window=False):
 
         self.hf_token = hf_token
         self.set_layer_names_dict()
@@ -241,6 +253,24 @@ class AirLLMLlamaMlx:
         self.show_memory_util = show_memory_util
         self.least_available = None
         self.initial_available = psutil.virtual_memory().available / 1024 / 1024
+
+        # --- Adaptive multi-layer streaming configuration (Apple Silicon) ---
+        self.adaptive_streaming = adaptive_streaming
+        self.adaptive_manager = None
+        self.adaptive_engine = None
+        if adaptive_streaming:
+            mode = WindowMode.AUTO if auto_window else WindowMode.FIXED
+            cfg = AdaptiveLayerManagerConfig(
+                mode=mode,
+                window_size=window_size,
+                max_resident_layers=max_resident_layers,
+                memory_safety_reserve_bytes=int(memory_safety_reserve_gb * 1024 ** 3),
+                prefetch_distance=prefetch_distance,
+            )
+            self.adaptive_manager = AdaptiveLayerManager(
+                config=cfg,
+                memory_provider=host_memory_provider,
+            )
 
 
 
@@ -261,6 +291,11 @@ class AirLLMLlamaMlx:
         self.layer_names = [self.layer_names_dict['embed']] + \
                            [f'{self.layer_names_dict["layer_prefix"]}.{i}' for i in range(self.model_args.n_layers)] + \
                            [self.layer_names_dict['norm'], self.layer_names_dict['lm_head']]
+
+        # Register the transformer layer names (indices 1..n_layers) with the
+        # adaptive manager so it can track residency for the sliding window.
+        if self.adaptive_manager is not None:
+            self.adaptive_manager.register_layers(self.layer_names)
 
         self.tokenizer = self.get_tokenizer(hf_token=hf_token)
 
@@ -286,12 +321,90 @@ class AirLLMLlamaMlx:
         s = self.tokenizer.decode([t.item() for t in tokens])
         return s
 
+    def _load_tied_lm_head_state(self):
+        """Load the lm_head weights, falling back to tied embeddings.
+
+        Some models (e.g. SmolLM) share the lm_head weights with the embedding
+        layer and do not persist a separate lm_head shard. In that case we reuse
+        the embedding weights so the MLX path works with tied-embedding
+        checkpoints.
+        """
+        embed_state = ModelPersister.get_model_persister().load_model(
+            self.layer_names_dict['embed'], self.checkpoint_path
+        )
+        # The persister returns the embedding under 'tok_embeddings';
+        # nn.Linear.update() expects a 'weight' key.
+        return {'weight': embed_state['tok_embeddings']['weight']}
+
+    def _build_adaptive_engine(self):
+        """Build a MultiLayerStreamEngine for the transformer layer loop.
+
+        The engine loads each transformer layer (indices 1..n_layers in
+        ``self.layer_names``) via the MLX persister, moves it onto the device,
+        executes it, and releases it when it slides out of the window.
+        """
+        layer_indices = list(range(1, self.model_args.n_layers + 1))
+
+        def load_layer(idx):
+            return ModelPersister.get_model_persister().load_model(
+                f'{self.layer_names_dict["layer_prefix"]}.{idx - 1}',
+                self.checkpoint_path,
+            )['layers'][idx - 1]
+
+        def move_to_device(idx, state):
+            # MLX arrays are lazy; the persister already returns device-ready
+            # arrays. Nothing extra to do here.
+            return state
+
+        def execute(idx):
+            l = TransformerBlock(args=self.model_args)
+            l.update(load_layer(idx))
+            slot = idx - 1
+            # Pass the existing KV cache for this layer (None during prompt
+            # processing, the cached KV during generation).
+            prev_cache = None
+            if slot < len(self._adaptive_cache):
+                prev_cache = self._adaptive_cache[slot]
+            out, c = l(self._adaptive_x, mask=self._adaptive_mask, cache=prev_cache)
+            mx.eval(out)
+            # Chain the output into the next layer's input.
+            self._adaptive_x = out
+            # The cache list is grown during prompt processing (append) and
+            # overwritten during generation (index assignment).
+            while len(self._adaptive_cache) <= slot:
+                self._adaptive_cache.append(None)
+            self._adaptive_cache[slot] = c
+            return out
+
+        def release(idx):
+            # MLX layers are ephemeral; nothing persistent to release.
+            return None
+
+        return MultiLayerStreamEngine(
+            layer_names=[self.layer_names[i] for i in layer_indices],
+            load_layer=load_layer,
+            move_to_device=move_to_device,
+            execute=execute,
+            release=release,
+            manager=self.adaptive_manager,
+        )
+
     def model_generate(self, x, temperature=0, max_new_tokens=None):
         cache = []
         TEST_NO_LAYERED = True
 
         # Make an additive causal mask. We will need that to process the prompt.
         mask = nn.MultiHeadAttention.create_additive_causal_mask(x.shape[1])
+
+        # --- Adaptive multi-layer streaming path (Apple Silicon) ---
+        # When enabled, the transformer layer loop is driven by the
+        # MultiLayerStreamEngine, which keeps a sliding window of resident
+        # layers and prefetches the next layer asynchronously. The original
+        # synchronous single-layer path below remains the default fallback.
+        if self.adaptive_streaming:
+            self._adaptive_cache = cache
+            self._adaptive_x = None
+            self.adaptive_engine = self._build_adaptive_engine()
 
         # First we process the prompt x the same was as in __call__ but
         # save the caches in cache
@@ -300,6 +413,11 @@ class AirLLMLlamaMlx:
         self.tok_embeddings = nn.Embedding(self.model_args.vocab_size, self.model_args.dim)
         #w0 = self.tok_embeddings.weight[0][0]
         mask = mask.astype(self.tok_embeddings.weight.dtype)
+
+        # Capture the dtype-cast mask for the adaptive engine (the mask must
+        # match the embedding weight dtype used in the layer loop).
+        if self.adaptive_streaming:
+            self._adaptive_mask = mask
 
         self.record_memory('before_loading_tok')
         update_weights = ModelPersister.get_model_persister().load_model(self.layer_names_dict['embed'], self.checkpoint_path)
@@ -325,26 +443,35 @@ class AirLLMLlamaMlx:
         self.record_memory('after_tok_embeddings')
         #for l in self.layers:
 
-        for il in tqdm(range(self.model_args.n_layers), desc='running layers'):
-            self.record_memory(f'before layer {il}')
-            l = TransformerBlock(args=self.model_args)
-            l.update(
-                ModelPersister.get_model_persister().load_model(f'{self.layer_names_dict["layer_prefix"]}.{il}',
+        if self.adaptive_streaming:
+            # Adaptive path: drive the layer loop through the sliding-window
+            # engine, which prefetches the next layer while the current one
+            # executes. The engine writes each layer's cache into
+            # self._adaptive_cache (== cache) and returns the final x.
+            self._adaptive_x = x
+            x = self.adaptive_engine.run(start_idx=1, end_idx=self.model_args.n_layers + 1)
+            self._adaptive_x = None
+        else:
+            for il in tqdm(range(self.model_args.n_layers), desc='running layers'):
+                self.record_memory(f'before layer {il}')
+                l = TransformerBlock(args=self.model_args)
+                l.update(
+                    ModelPersister.get_model_persister().load_model(f'{self.layer_names_dict["layer_prefix"]}.{il}',
                                                                      self.checkpoint_path)['layers'][il]
-            )
+                )
 
-            x, c = l(x, mask=mask)
-            # force execution
-            mx.eval(x)
-            # We store the per layer cache in a simple python list
-            cache.append(c)
+                x, c = l(x, mask=mask)
+                # force execution
+                mx.eval(x)
+                # We store the per layer cache in a simple python list
+                cache.append(c)
 
-            if not self.test_nonlayered:
-                del l
-                gc.collect()
-            else:
-                self.layers.append(l)
-            self.record_memory(f'after layer {il}')
+                if not self.test_nonlayered:
+                    del l
+                    gc.collect()
+                else:
+                    self.layers.append(l)
+                self.record_memory(f'after layer {il}')
 
         self.record_memory('before_norm')
         self.norm = RMSNorm(self.model_args.dim, eps=self.model_args.norm_eps)
@@ -362,9 +489,21 @@ class AirLLMLlamaMlx:
         # We only care about the last logits that generate the next token
         self.record_memory('before_lmhead')
         self.output = nn.Linear(self.model_args.dim, self.model_args.vocab_size, bias=False)
-        self.output.update(
-            ModelPersister.get_model_persister().load_model(self.layer_names_dict['lm_head'], self.checkpoint_path)['output']
-        )
+        # Some models (e.g. SmolLM) use tied embeddings: there is no separate
+        # lm_head shard. Fall back to the embedding shard in that case so the
+        # MLX path works with tied-embedding checkpoints too.
+        lm_head_state = None
+        try:
+            lm_head_state = ModelPersister.get_model_persister().load_model(
+                self.layer_names_dict['lm_head'], self.checkpoint_path
+            )['output']
+        except Exception:  # noqa: BLE001 - tied-embedding fallback
+            logger.warning(
+                "lm_head shard not found; falling back to tied embeddings",
+                exc_info=True,
+            )
+            lm_head_state = self._load_tied_lm_head_state()
+        self.output.update(lm_head_state)
         y = self.output(x[:, -1])
         # force execution
         mx.eval(y)
@@ -411,26 +550,37 @@ class AirLLMLlamaMlx:
                 gc.collect()
             self.record_memory('after_tok_embeddings')
 
-            for i in tqdm(range(len(cache)), desc='running layers'):
-                self.record_memory(f'before layer {il}')
-                # We are overwriting the arrays in the cache list. When
-                # the computation will happen, MLX will be discarding the
-                # old cache the moment it is not needed anymore.
+            if self.adaptive_streaming:
+                # Adaptive path: reuse the sliding-window engine for the
+                # generation step. The engine's execute callback reads
+                # self._adaptive_x and writes each layer's cache into
+                # self._adaptive_cache (== cache). During generation there is
+                # no causal mask (single new token with cached KV).
+                self._adaptive_x = x
+                self._adaptive_mask = None
+                x = self.adaptive_engine.run(start_idx=1, end_idx=self.model_args.n_layers + 1)
+                self._adaptive_x = None
+            else:
+                for i in tqdm(range(len(cache)), desc='running layers'):
+                    self.record_memory(f'before layer {il}')
+                    # We are overwriting the arrays in the cache list. When
+                    # the computation will happen, MLX will be discarding the
+                    # old cache the moment it is not needed anymore.
 
-                if not self.test_nonlayered:
-                    l = TransformerBlock(args=self.model_args)
-                    l.update(ModelPersister.get_model_persister().load_model(f'{self.layer_names_dict["layer_prefix"]}.{i}',
-                                                                             self.checkpoint_path)['layers'][i])
-                else:
-                    l = self.layers[i]
+                    if not self.test_nonlayered:
+                        l = TransformerBlock(args=self.model_args)
+                        l.update(ModelPersister.get_model_persister().load_model(f'{self.layer_names_dict["layer_prefix"]}.{i}',
+                                                                                 self.checkpoint_path)['layers'][i])
+                    else:
+                        l = self.layers[i]
 
-                x, cache[i] = l(x, mask=None, cache=cache[i])
-                # force execution
-                mx.eval(x)
-                if not self.test_nonlayered:
-                    del l
-                    gc.collect()
-                self.record_memory(f'after layer {il}')
+                    x, cache[i] = l(x, mask=None, cache=cache[i])
+                    # force execution
+                    mx.eval(x)
+                    if not self.test_nonlayered:
+                        del l
+                        gc.collect()
+                    self.record_memory(f'after layer {il}')
 
             self.record_memory('before_norm')
             if not self.test_nonlayered:
@@ -448,7 +598,13 @@ class AirLLMLlamaMlx:
 
             if not self.test_nonlayered:
                 self.output = nn.Linear(self.model_args.dim, self.model_args.vocab_size, bias=False)
-                self.output.update(ModelPersister.get_model_persister().load_model(self.layer_names_dict['lm_head'], self.checkpoint_path)['output'])
+                try:
+                    lm_head_state = ModelPersister.get_model_persister().load_model(
+                        self.layer_names_dict['lm_head'], self.checkpoint_path
+                    )['output']
+                except Exception:  # noqa: BLE001 - tied-embedding fallback
+                    lm_head_state = self._load_tied_lm_head_state()
+                self.output.update(lm_head_state)
             y = sample(self.output(x[:, -1]))
 
             # force execution
