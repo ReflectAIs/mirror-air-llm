@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+import os
 import time
 import gc
 from tqdm import tqdm
@@ -309,6 +310,9 @@ class AirLLMLlamaMlx:
         # Apply quantization settings (None = FP16, 4/8 = quantized).
         self.model_args.quantize_bits = quantize_bits
         self.model_args.quantize_group_size = quantize_group_size
+        # When True, weights are loaded from a persistent quantized checkpoint
+        # (already quantized) rather than quantized on the fly.
+        self._use_persistent_quantized = quantize_bits is not None
 
         self.layer_names = [self.layer_names_dict['embed']] + \
                            [f'{self.layer_names_dict["layer_prefix"]}.{i}' for i in range(self.model_args.n_layers)] + \
@@ -401,6 +405,16 @@ class AirLLMLlamaMlx:
         layer_indices = list(range(1, self.model_args.n_layers + 1))
 
         def load_layer(idx):
+            if self.model_args.quantize_bits is not None:
+                # Load from the persistent quantized checkpoint (e.g. .8bit).
+                from .quantize_checkpoint import load_quantized_layer
+                qpath = f"{self.checkpoint_path}.{self.model_args.quantize_bits}bit"
+                state = load_quantized_layer(
+                    os.path.join(qpath, f'{self.layer_names_dict["layer_prefix"]}.{idx - 1}.mlx.npz')
+                )
+                # load_quantized_layer applies the torch->MLX renames and
+                # reconstructs the nested structure for QuantizedLinear.update().
+                return state
             return ModelPersister.get_model_persister().load_model(
                 f'{self.layer_names_dict["layer_prefix"]}.{idx - 1}',
                 self.checkpoint_path,
@@ -420,8 +434,11 @@ class AirLLMLlamaMlx:
                 state = self.adaptive_engine.get_resident_state(idx)
             if state is None:
                 state = load_layer(idx)
-            # Quantize the weights if quantize_bits is set (for QuantizedLinear).
-            state = self._quantize_state(state)
+            # If loading from a persistent quantized checkpoint, the weights are
+            # already quantized (dicts of weight/scales/biases) — do NOT
+            # re-quantize. Otherwise quantize on the fly.
+            if not self._use_persistent_quantized:
+                state = self._quantize_state(state)
             l.update(state)
             slot = idx - 1
             # Pass the existing KV cache for this layer (None during prompt
