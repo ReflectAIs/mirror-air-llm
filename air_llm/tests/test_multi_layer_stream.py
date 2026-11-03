@@ -380,5 +380,90 @@ class TestNoDuplicateLoading(unittest.TestCase):
             engine.shutdown()
 
 
+class TestCacheConsistency(unittest.TestCase):
+    """Phase 7.7: get_resident_state must return the correct layer's state.
+
+    Verifies that reusing resident state (the Phase 7.1 fix) does not return a
+    stale or cross-contaminated state for a different layer.
+    """
+
+    def test_resident_state_matches_layer_index(self):
+        disk = FakeDisk(4)
+        layer_names = [f"layer.{i}" for i in range(4)]
+        resident = {}
+
+        def load_layer(idx):
+            return disk.load(idx)
+
+        def move_to_device(idx, state):
+            resident[idx] = state
+
+        def execute(idx):
+            return idx
+
+        def release(idx):
+            resident.pop(idx, None)
+
+        manager = AdaptiveLayerManager(
+            AdaptiveLayerManagerConfig(mode=WindowMode.FIXED, window_size=2)
+        )
+        engine = MultiLayerStreamEngine(
+            layer_names=layer_names,
+            load_layer=load_layer,
+            move_to_device=move_to_device,
+            execute=execute,
+            release=release,
+            manager=manager,
+        )
+        try:
+            engine.run()
+            # Each resident layer's state must match its own index.
+            for idx in engine.manager.resident_layers():
+                state = engine.get_resident_state(idx)
+                self.assertEqual(state["layer"], idx,
+                                 f"layer {idx} returned wrong state")
+        finally:
+            engine.shutdown()
+
+    def test_prefetch_disabled_loads_synchronously(self):
+        """Phase 7.5: with prefetch disabled, layers still load correctly."""
+        disk = FakeDisk(3)
+        layer_names = [f"layer.{i}" for i in range(3)]
+        resident = {}
+        executed = []
+
+        def load_layer(idx):
+            return disk.load(idx)
+
+        def move_to_device(idx, state):
+            resident[idx] = state
+
+        def execute(idx):
+            executed.append(idx)
+            return idx
+
+        def release(idx):
+            resident.pop(idx, None)
+
+        manager = AdaptiveLayerManager(
+            AdaptiveLayerManagerConfig(mode=WindowMode.FIXED, window_size=2)
+        )
+        engine = MultiLayerStreamEngine(
+            layer_names=layer_names,
+            load_layer=load_layer,
+            move_to_device=move_to_device,
+            execute=execute,
+            release=release,
+            manager=manager,
+        )
+        engine.prefetch_enabled = False
+        try:
+            engine.run()
+            self.assertEqual(executed, [0, 1, 2])
+            self.assertEqual(disk.load_counts, [1, 1, 1])
+        finally:
+            engine.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
