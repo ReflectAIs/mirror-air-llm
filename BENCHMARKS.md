@@ -15,6 +15,11 @@ at runtime.
 > does not reduce memory in the current implementation (holds FP16 + quantized
 > weights). See [`PHASE8_REPORT.md`](PHASE8_REPORT.md).
 
+> **Phase 9 update**: Persistent quantized checkpoints (`.8bit`/`.4bit`) reduce
+> **disk** (46.8%/71.8%) and preserve quality (8-bit byte-identical) but do
+> **NOT reduce runtime RSS** — the quantized weights are larger in memory for
+> small matrices. See [`PHASE9_REPORT.md`](PHASE9_REPORT.md).
+
 ## 1. Benchmark Suite
 
 Two benchmarks are provided:
