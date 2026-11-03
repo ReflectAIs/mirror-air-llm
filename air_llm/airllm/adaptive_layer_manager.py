@@ -392,7 +392,10 @@ class AdaptiveLayerManager:
                 return False
             if resident >= self.config.max_resident_layers:
                 return False
-            # Only prefetch within the configured distance.
+            # Only prefetch within the configured distance. A distance of 0
+            # disables prefetching entirely.
+            if self.config.prefetch_distance <= 0:
+                return False
             nxt = current_idx + 1
             if nxt >= self._total_layers:
                 return False

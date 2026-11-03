@@ -358,7 +358,14 @@ class AirLLMLlamaMlx:
 
         def execute(idx):
             l = TransformerBlock(args=self.model_args)
-            l.update(load_layer(idx))
+            # Reuse the weights already loaded by the prefetch queue instead of
+            # reloading them from disk (avoids a redundant double-load).
+            state = None
+            if self.adaptive_engine is not None:
+                state = self.adaptive_engine.get_resident_state(idx)
+            if state is None:
+                state = load_layer(idx)
+            l.update(state)
             slot = idx - 1
             # Pass the existing KV cache for this layer (None during prompt
             # processing, the cached KV during generation).
@@ -380,7 +387,7 @@ class AirLLMLlamaMlx:
             # MLX layers are ephemeral; nothing persistent to release.
             return None
 
-        return MultiLayerStreamEngine(
+        engine = MultiLayerStreamEngine(
             layer_names=[self.layer_names[i] for i in layer_indices],
             load_layer=load_layer,
             move_to_device=move_to_device,
@@ -388,6 +395,12 @@ class AirLLMLlamaMlx:
             release=release,
             manager=self.adaptive_manager,
         )
+        # MLX loading creates lazy arrays tied to the calling thread. A
+        # background prefetch worker's arrays cannot be evaluated in the main
+        # thread (raises "There is no Stream(...) in current thread"), so
+        # disable the background prefetch worker and load synchronously.
+        engine.prefetch_enabled = False
+        return engine
 
     def model_generate(self, x, temperature=0, max_new_tokens=None):
         cache = []

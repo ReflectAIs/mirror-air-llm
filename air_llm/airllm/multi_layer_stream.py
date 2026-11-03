@@ -89,6 +89,12 @@ class MultiLayerStreamEngine:
             loader=self._load_layer, max_workers=1, max_queue_size=2
         )
         self._prefetch_loader = self._load_layer
+        # Whether the background prefetch worker is used. When False, layers
+        # are loaded synchronously in the main thread. This is required for
+        # backends where loading creates lazy arrays tied to the calling
+        # thread (e.g. MLX), because a background thread's arrays cannot be
+        # evaluated in the main thread.
+        self.prefetch_enabled = True
 
         self._lock = threading.RLock()
         # Cache of loaded state dicts for resident layers, keyed by index.
@@ -157,6 +163,15 @@ class MultiLayerStreamEngine:
         self._prefetch.cancel_all()
         self._prefetch.shutdown(wait=True)
 
+    def get_resident_state(self, idx: int) -> object:
+        """Return the already-loaded state dict for a resident layer.
+
+        This lets the execute callback reuse the weights that were loaded by
+        the prefetch queue, avoiding a redundant second disk load.
+        """
+        with self._lock:
+            return self._resident_state.get(idx)
+
     # ------------------------------------------------------------------ #
     # Internals
     # ------------------------------------------------------------------ #
@@ -165,15 +180,21 @@ class MultiLayerStreamEngine:
         """Load layer ``idx`` (from prefetch cache or disk) and move to device."""
         if self.manager.is_resident(idx):
             return
-        if self.manager.is_loading(idx):
+        if self.prefetch_enabled and self.manager.is_loading(idx):
             # Another thread is loading it; wait for it via the queue.
             state = self._prefetch.get(idx)
         else:
             self.manager.mark_loading(idx)
-            try:
-                state = self._prefetch.get(idx)
-            except PrefetchCancelled:
-                # The prefetch was cancelled; load synchronously.
+            if self.prefetch_enabled:
+                try:
+                    state = self._prefetch.get(idx)
+                except PrefetchCancelled:
+                    # The prefetch was cancelled; load synchronously.
+                    state = self._load_layer(idx)
+            else:
+                # Prefetch disabled: load synchronously in the main thread.
+                # This is required for backends (e.g. MLX) where loading creates
+                # lazy arrays tied to the calling thread.
                 state = self._load_layer(idx)
             self.stats["disk_loads"] += 1
 
@@ -195,6 +216,8 @@ class MultiLayerStreamEngine:
 
     def _maybe_prefetch(self, current_idx: int) -> None:
         """Prefetch the next layer if the manager says there is room."""
+        if not self.prefetch_enabled:
+            return
         target = self.manager.next_prefetch_target(current_idx)
         if target is None:
             return

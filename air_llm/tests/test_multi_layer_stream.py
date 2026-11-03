@@ -305,5 +305,80 @@ class TestInterruptedLoading(unittest.TestCase):
             engine.shutdown()
 
 
+class TestNoDuplicateLoading(unittest.TestCase):
+    """Regression tests for Phase 7.1: a resident layer must not be reloaded.
+
+    The execute callback should reuse the weights already loaded by the
+    prefetch queue (via get_resident_state) instead of loading them again.
+    """
+
+    def _make_engine(self, window_size=2, n_layers=4):
+        disk = FakeDisk(n_layers)
+        layer_names = [f"layer.{i}" for i in range(n_layers)]
+        resident = {}
+        executed = []
+
+        def load_layer(idx):
+            return disk.load(idx)
+
+        def move_to_device(idx, state):
+            resident[idx] = state
+
+        def execute(idx):
+            executed.append(idx)
+            return idx
+
+        def release(idx):
+            resident.pop(idx, None)
+
+        manager = AdaptiveLayerManager(
+            AdaptiveLayerManagerConfig(mode=WindowMode.FIXED, window_size=window_size)
+        )
+        engine = MultiLayerStreamEngine(
+            layer_names=layer_names,
+            load_layer=load_layer,
+            move_to_device=move_to_device,
+            execute=execute,
+            release=release,
+            manager=manager,
+        )
+        return engine, disk
+
+    def test_resident_state_is_available(self):
+        engine, disk = self._make_engine()
+        try:
+            engine.run()
+            # After running, the last resident layer's state should be retrievable.
+            state = engine.get_resident_state(3)
+            self.assertIsNotNone(state)
+            self.assertEqual(state["layer"], 3)
+        finally:
+            engine.shutdown()
+
+    def test_resident_layer_not_reloaded_across_generation_steps(self):
+        engine, disk = self._make_engine(window_size=2, n_layers=4)
+        try:
+            # First pass loads every layer once.
+            engine.run()
+            loads_after_first = list(disk.load_counts)
+            # Second pass: layers 2,3 are still resident (window=2) and must
+            # NOT be reloaded.
+            engine.run()
+            self.assertEqual(disk.load_counts[2], loads_after_first[2])
+            self.assertEqual(disk.load_counts[3], loads_after_first[3])
+        finally:
+            engine.shutdown()
+
+    def test_get_resident_state_returns_none_for_evicted_layer(self):
+        engine, disk = self._make_engine(window_size=1, n_layers=4)
+        try:
+            engine.run()
+            # With window=1, only the last layer remains resident.
+            self.assertIsNotNone(engine.get_resident_state(3))
+            self.assertIsNone(engine.get_resident_state(0))
+        finally:
+            engine.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
